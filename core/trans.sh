@@ -10,7 +10,7 @@ set -eE
 
 # 用于判断 reinstall.sh 和 trans.sh 是否兼容
 # shellcheck disable=SC2034
-SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0004
+SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0005
 
 TRUE=0
 FALSE=1
@@ -1163,6 +1163,10 @@ insert_into_file() {
 
         case "$location" in
         before) line_num=$((line_num - 1)) ;;
+        replace)
+            sed -i "${line_num}d" "$file"
+            line_num=$((line_num - 1))
+            ;;
         after) ;;
         *) return 1 ;;
         esac
@@ -1711,20 +1715,6 @@ install_alpine() {
         set_ssh_keys_and_del_password /os
     fi
 
-    # alpine 3.24+
-    # 要从 /etc/inittab 删除多余的 tty0
-    # 否则开机时 vnc 会有两个登录提示，一个是 tty0，一个是 tty1
-
-    # sed 找到 # enable login on alternative console 的行
-    # 用 N 读取下一行到当前空间
-    # 再匹配 \ntty0:
-    sed -i '
-/^# enable login on alternative console$/{
-    N
-    /\ntty0:/d
-}
-' /os/etc/inittab
-
     # 下载 fix-eth-name
     download "$confhome/fix-eth-name.sh" /os/fix-eth-name.sh
     download "$confhome/fix-eth-name.initd" /os/etc/init.d/fix-eth-name
@@ -1812,7 +1802,8 @@ install_nixos() {
     ram_per_thread=2048
 
     threads=$(get_build_threads $ram_per_thread)
-    swap_size=$(get_need_swap_size $ram_per_thread)
+    # 最少需要的总内存 = 1 个编译线程所需的内存 + Alpine Live OS 所需的内存 (512M)
+    swap_size=$(get_need_swap_size $((ram_per_thread + 512)))
 
     show_nixos_config() {
         echo
@@ -2073,6 +2064,21 @@ EOF
         )
     fi
 
+    if is_tencent_cloud; then
+        # 不能用 /bin/sh 和 /bin/echo
+        # /nix/store/84akrjvm0clyjkwx3agr03j2iz1w4kxi-initrd-udev-rules/99-local.rules (origin unknown) contains references to /bin/sh and /bin/echo.
+        nix_udev_rules=$(
+            cat <<EOF
+services.udev.extraRules = ''
+  KERNEL=="vd*[a-z]", ACTION=="add|change", SUBSYSTEM=="block", ATTR{queue/max_sectors_kb}="512"
+'';
+boot.initrd.services.udev.rules = ''
+  KERNEL=="vd*[a-z]", ACTION=="add|change", SUBSYSTEM=="block", ATTR{queue/max_sectors_kb}="512"
+'';
+EOF
+        )
+    fi
+
     # TODO: 准确匹配网卡，添加 udev 或者直接配置 networkd 匹配 mac
     create_nixos_network_config /tmp/nixos_network_config.nix
 
@@ -2085,6 +2091,7 @@ boot.kernelParams = [ $(get_ttys console= | quote_word) ];
 $nix_users
 $nix_openssh
 $nix_frpc
+$nix_udev_rules
 $(cat /tmp/nixos_network_config.nix)
 ###################################################
 EOF
@@ -2334,8 +2341,18 @@ install_arch_gentoo_aosc() {
     )
 
     set_locale() {
-        echo "C.UTF-8 UTF-8" >>$os_dir/etc/locale.gen
+        # 如果存在注释/非注释的 en_US.UTF-8 UTF-8
+        # 则取消注释
+        if grep -Eq '^[# ]*en_US\.UTF-8 UTF-8' $os_dir/etc/locale.gen; then
+            sed -Ei 's/^[# ]*en_US\.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' $os_dir/etc/locale.gen
+        else
+            echo 'en_US.UTF-8 UTF-8' >>$os_dir/etc/locale.gen
+        fi
         chroot $os_dir locale-gen
+
+        # chroot $os_dir localectl set-locale en_US.UTF-8
+        # chroot $os_dir systemd-firstboot --locale=en_US.UTF-8 --force
+        echo 'LANG=en_US.UTF-8' >$os_dir/etc/locale.conf
     }
 
     # shellcheck disable=SC2317
@@ -2360,7 +2377,7 @@ install_arch_gentoo_aosc() {
 
         # 设置 repo
         insert_into_file $alpine_rootfs/etc/pacman.conf before '\[core\]' <<EOF
-SigLevel = Never
+SigLevel = Required DatabaseOptional
 ParallelDownloads = 5
 EOF
         cat <<EOF >>$alpine_rootfs/etc/pacman.conf
@@ -2373,11 +2390,46 @@ EOF
         mkdir -p $alpine_rootfs/etc/pacman.d
         # shellcheck disable=SC2016
         case "$(uname -m)" in
-        x86_64) dir='$repo/os/$arch' ;;
-        aarch64) dir='$arch/$repo' ;;
+        x86_64) repo_pattem='$repo/os/$arch' ;;
+        aarch64) repo_pattem='$arch/$repo' ;;
         esac
-        # shellcheck disable=SC2154
-        echo "Server = $mirror/$dir" >$alpine_rootfs/etc/pacman.d/mirrorlist
+        echo "Server = $mirror/$repo_pattem" >$alpine_rootfs/etc/pacman.d/mirrorlist
+
+        # 下载 core.db
+        core_dir=$(echo "$repo_pattem" | sed -e "s/\$repo/core/" -e "s/\$arch/$(uname -m)/")
+        download $mirror/$core_dir/core.db $alpine_rootfs/tmp/core.db
+
+        # 下载 archlinux-keyring archlinuxarm-keyring 包
+        # arch x86 是 tar.zst
+        # arch arm 是 tar.xz
+        xz_or_zstd=$([ "$(uname -m)" = aarch64 ] && echo xz || echo zstd)
+        apk add tar file $xz_or_zstd
+
+        keyrings=archlinux-keyring
+        if [ "$(uname -m)" = aarch64 ]; then
+            keyrings="$keyrings archlinuxarm-keyring"
+        fi
+
+        for keyring in $keyrings; do
+            # 找到包名
+            keyring_pkg_tar_xx=$(tar -xf $alpine_rootfs/tmp/core.db -O --wildcards "$keyring-*/desc" |
+                grep "^$keyring-.*-any\.pkg\.tar\..*" | sort -Vr | head -1)
+
+            # 下载并解压
+            download $mirror/$core_dir/$keyring_pkg_tar_xx $alpine_rootfs/tmp/$keyring_pkg_tar_xx
+            tar -xf $alpine_rootfs/tmp/$keyring_pkg_tar_xx \
+                -C $alpine_rootfs \
+                usr/share/pacman/keyrings/
+            rm -f $alpine_rootfs/tmp/$keyring_pkg_tar_xx
+        done
+
+        # 清理
+        rm -f $alpine_rootfs/tmp/core.db
+        apk del tar file $xz_or_zstd
+
+        # 初始化 pacman keyring
+        chroot $alpine_rootfs pacman-key --init
+        chroot $alpine_rootfs pacman-key --populate
 
         # 安装系统
         # 要安装分区工具(包含 fsck.xxx)，用于 initramfs 检查分区数据
@@ -2425,9 +2477,6 @@ EOF
         # bsdtar: bsdtar: Failed to set default locale
         # Failed to set default locale
         set_locale
-        if [ "$(uname -m)" = aarch64 ]; then
-            chroot $os_dir pacman-key --lsign-key builder@archlinuxarm.org
-        fi
 
         # firmware + microcode
         if fw_pkgs=$(get_ucode_firmware_pkgs) && [ -n "$fw_pkgs" ]; then
@@ -2928,6 +2977,11 @@ create_part() {
     wipefs -a -f /dev/$xda
     apk del wipefs
 
+    # 下面用 dd 擦除 bios_grub 分区
+    # 因为硬盘同时存在 efi bios_grub 分区时
+    # efi 平台没用到 bios_grub 分区
+    # 不擦除 bios_grub 分区的话，parted 会显示残留的文件系统签名
+
     # shellcheck disable=SC2154
     if [ "$distro" = windows ]; then
         if ! size_bytes=$(get_link_file_size "$iso"); then
@@ -3049,8 +3103,8 @@ create_part() {
                 set 1 bios_grub on
             update_part
 
-            echo                                    #1 bios_boot
-            mkfs.ext4 -F $ext4_opts "/dev/$(xda 2)" #2 os + installer
+            dd if=/dev/zero of="/dev/$(xda 1)" bs=1M count=100 #1 bios_grub
+            mkfs.ext4 -F $ext4_opts "/dev/$(xda 2)"            #2 os + installer
         else
             # bios
             parted /dev/$xda -s -- \
@@ -3060,8 +3114,8 @@ create_part() {
                 set 2 boot on
             update_part
 
-            echo                                    #1 官方安装有这个分区
-            mkfs.ext4 -F $ext4_opts "/dev/$(xda 2)" #2 os + installer
+            dd if=/dev/zero of="/dev/$(xda 1)" bs=1M count=100 #1 官方安装有这个分区
+            mkfs.ext4 -F $ext4_opts "/dev/$(xda 2)"            #2 os + installer
         fi
     elif is_use_cloud_image; then
         installer_part_size="$(get_cloud_image_part_size)"
@@ -3093,9 +3147,9 @@ create_part() {
                     set 1 bios_grub on
                 update_part
 
-                echo                                      #1 bios_boot
-                echo                                      #2 os 用目标系统的格式化工具
-                mkfs.ext4 -F -L installer "/dev/$(xda 3)" #3 installer
+                dd if=/dev/zero of="/dev/$(xda 1)" bs=1M count=1 #1 bios_grub
+                echo                                             #2 os 用目标系统的格式化工具
+                mkfs.ext4 -F -L installer "/dev/$(xda 3)"        #3 installer
             fi
         else
             # 使用 dd qcow2
@@ -3135,8 +3189,8 @@ create_part() {
                 set 1 bios_grub on
             update_part
 
-            echo                                    #1 bios_boot
-            mkfs.ext4 -F $ext4_opts "/dev/$(xda 2)" #2 os
+            dd if=/dev/zero of="/dev/$(xda 1)" bs=1M count=1 #1 bios_grub
+            mkfs.ext4 -F $ext4_opts "/dev/$(xda 2)"          #2 os
         else
             # bios
             parted /dev/$xda -s -- \
@@ -3148,7 +3202,7 @@ create_part() {
             mkfs.ext4 -F $ext4_opts "/dev/$(xda 1)" #1 os
         fi
     else
-        # 安装红帽系或ubuntu
+        # iso 安装红帽系或ubuntu
         # 对于红帽系是临时分区表，安装时除了 installer 分区，其他分区会重建为默认的大小
         # 对于ubuntu是最终分区表，因为 ubuntu 的安装器不能调整个别分区，只能重建整个分区表
         # installer 2g分区用fat格式刚好塞得下ubuntu-22.04.3 iso，而ext4塞不下或者需要改参数
@@ -3191,7 +3245,7 @@ create_part() {
                 set 1 bios_grub on
             update_part
 
-            echo                                                 #1 bios_boot
+            dd if=/dev/zero of="/dev/$(xda 1)" bs=1M count=1     #1 bios_grub
             mkfs.ext4 -F -L os "/dev/$(xda 2)"                   #2 os
             mkfs.ext4 -F -L installer $ext4_opts "/dev/$(xda 3)" #3 installer
         else
@@ -3212,7 +3266,7 @@ create_part() {
     update_part
 
     # alpine 删除分区工具，防止 256M 小机爆内存
-    # setup-disk /dev/sda 会保留格式���工具，我们也保留
+    # setup-disk /dev/sda 会保留格式化工具，我们也保留
     if [ "$distro" = alpine ]; then
         apk del parted
     fi
@@ -4098,7 +4152,7 @@ EOF
     fi
 
     # opensuse
-    # 1. kernel-default-base 缺少 nvme gve mlx5 mana 驱动，换成 kernel-default
+    # 1. kernel-default-base 缺少 ena gve mlx mana 驱动，换成 kernel-default
     # 2. 添加微码+固件
     # https://documentation.suse.com/smart/virtualization-cloud/html/minimal-vm/index.html
     if grep -q opensuse $os_dir/etc/os-release; then
@@ -4120,11 +4174,18 @@ EOF
         rm /net.cfg
 
         # 选择新内核
-        # 只有 leap 有 kernel-azure
-        if grep -iq leap $os_dir/etc/os-release && [ "$(get_cloud_vendor)" = azure ]; then
-            target_kernel='kernel-azure'
-        else
+        if [ "$no_cloud_kernel" = 1 ]; then
             target_kernel='kernel-default'
+        else
+            # 只有 leap 有 kernel-azure
+            # shellcheck disable=SC2046
+            if grep -iq leap $os_dir/etc/os-release && [ "$(get_cloud_vendor)" = azure ]; then
+                target_kernel='kernel-azure'
+            elif sh /can_use_cloud_kernel.sh "$xda" $(get_eths); then
+                target_kernel='kernel-default-base'
+            else
+                target_kernel='kernel-default'
+            fi
         fi
 
         # rpm -qi 不支持通配符
@@ -4657,10 +4718,17 @@ add_user_if_need() {
             chroot "$os_dir" adduser --help 2>&1 | grep -Fq -- BusyBox; then
             chroot "$os_dir" adduser --disabled-password "$username"
 
-        # debian/ubuntu
+        # 新版 debian/ubuntu
         elif is_have_cmd_on_disk "$os_dir" adduser &&
-            chroot "$os_dir" adduser --help 2>&1 | grep -Fq -- '--disabled-password'; then
+            chroot "$os_dir" adduser --help 2>&1 | grep -Fq -- '--disabled-password' &&
+            chroot "$os_dir" adduser --help 2>&1 | grep -Fq -- '--comment'; then
             chroot "$os_dir" adduser --disabled-password --comment '' "$username"
+
+        # 旧版 debian/ubuntu
+        elif is_have_cmd_on_disk "$os_dir" adduser &&
+            chroot "$os_dir" adduser --help 2>&1 | grep -Fq -- '--disabled-password' &&
+            chroot "$os_dir" adduser --help 2>&1 | grep -Fq -- '--gecos'; then
+            chroot "$os_dir" adduser --disabled-password --gecos '' "$username"
 
         # el
         elif is_have_cmd_on_disk "$os_dir" adduser &&
@@ -5467,7 +5535,7 @@ EOF
             if false; then
                 # anolis/openeuler/opencloudos 可能要安装 cloud-init
                 # opencloudos 无法使用 chroot $os_dir command -v xxx
-                # chroot: failed to run command ���command’: No such file or directory
+                # chroot: failed to run command ‘command’: No such file or directory
                 # 注意还要禁用 cloud-init 服务
                 if ! is_have_cmd_on_disk $os_dir cloud-init; then
                     chroot_dnf install cloud-init
@@ -6478,6 +6546,13 @@ get_drivers() {
     )
 }
 
+is_xda_non_standard_virtio_scsi() {
+    get_drivers "/sys/class/block/$xda" | grep -q virtio_scsi &&
+        device_path="$(readlink -f "/sys/class/block/$xda" | sed 's,/virtio.*,,')" &&
+        [ -e "$device_path/subsystem_vendor" ] &&
+        ! [ "$(cat "$device_path/subsystem_vendor")" = 0x1af4 ]
+}
+
 get_windows_type_from_windows_drive() {
     local os_dir=$1
 
@@ -6966,7 +7041,7 @@ install_windows() {
         if is_virt_contains virtio; then
             if [ "$vendor" = aliyun ] && is_nt_ver_ge 6.1 && [ "$arch_wim" = x86_64 ]; then
                 add_driver_aliyun_virtio
-            elif [ "$vendor" = qcloud ] && is_nt_ver_ge 6.1 && [ "$arch_wim" = x86_64 ]; then
+            elif [ "$vendor" = qcloud ] && is_nt_ver_ge 6.0 && { [ "$arch_wim" = x86 ] || [ "$arch_wim" = x86_64 ]; }; then
                 add_driver_qcloud_virtio
             # 未测试是否需要专用驱动
             elif false && [ "$vendor" = huawei ] && is_nt_ver_ge 6.0 && { [ "$arch_wim" = x86 ] || [ "$arch_wim" = x86_64 ]; }; then
@@ -7542,24 +7617,36 @@ EOF
         }
 
         case "$nt_ver" in
-        6.0 | 6.1) $support_sha256 &&
-            dir=archive-virtio/virtio-win-0.1.187-1 ||
-            dir=archive-virtio/virtio-win-0.1.173-9 ;;        # vista|w7|2k8|2k8R2
+        6.0 | 6.1)
+            if $support_sha256; then
+                if is_xda_non_standard_virtio_scsi; then
+                    dir=archive-virtio/virtio-win-0.1.187-1 # 甲骨文
+                else
+                    dir=stable-virtio
+                fi
+            else
+                dir=archive-virtio/virtio-win-0.1.173-9
+            fi
+            ;;                                                # vista|w7|2k8|2k8R2
         6.2 | 6.3) dir=archive-virtio/virtio-win-0.1.215-2 ;; # w8|w8.1|2k12|2k12R2
-        *)
-            # 先获取最新版本号，再下载
-            # 用 stable-virtio 的话国内镜像下载的可能是缓存的旧版
+        *) dir=stable-virtio ;;
+        esac
 
-            # anubis 默认策略拉黑了华为云，连验证的机会都没有
+        # 先获取最新版本号，再下载
+        # 用 stable-virtio 的话国内镜像下载的可能是缓存的旧版
 
-            # https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/
-            # 路径是网页，可能会弹出 anubis 验证
+        # anubis 默认策略拉黑了华为云，连验证的机会都没有
 
-            # https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/CHECKSUM
-            # 路径是文件，应该不会弹出 anubis 验证？
+        # https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/
+        # 路径是网页，可能会弹出 anubis 验证
+
+        # https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/CHECKSUM
+        # 路径是文件，应该不会弹出 anubis 验证？
+        if [ "$dir" = stable-virtio ]; then
             if ! dir=$(get_latest_virtio_dir "$baseurl"); then
-                mirror_baseurl=https://files.m.daocloud.io/$(echo "$baseurl" | sed -E 's,^https?://,,i')
-                if is_any_ipv4_has_internet && dir=$(get_latest_virtio_dir "$mirror_baseurl"); then
+                if is_any_ipv4_has_internet &&
+                    mirror_baseurl=https://files.m.daocloud.io/$(echo "$baseurl" | sed -E 's,^https?://,,i') &&
+                    dir=$(get_latest_virtio_dir "$mirror_baseurl"); then
                     baseurl=$mirror_baseurl
                 elif [ "$arch_wim" = x86 ] || [ "$arch_wim" = x86_64 ]; then
                     add_driver_virtio_from_rpm "$@"
@@ -7568,9 +7655,7 @@ EOF
                     error_and_exit "Failed to get latest virtio-win version."
                 fi
             fi
-            # dir=stable-virtio
-            ;;
-        esac
+        fi
 
         # 如果 dir 包含数字，则是从具体版本号文件夹下载，文件不会更新，可以使用国内镜像
         if [[ "$dir" =~ [0-9] ]]; then
@@ -7649,11 +7734,88 @@ EOF
     add_driver_qcloud_virtio() {
         info "Add drivers: QCloud virtio"
 
-        # 测试版?
-        # https://mirrors.tencent.com/install/cts/windows/Drivers.zip
+        # 标准型S8 | S8.LARGE8 实例安装 32 位 win10
+        # PE 阶段加载社区版 viostor 驱动后会自动重启
+        # 因此 32 位也需要用腾讯云版驱动
 
+        # 下面的版本以 win10 viostor amd64 inf 为准
+
+        # 58005 没有 32 位
+        # https://mirrors.cloud.tencent.com/install/windows/virtio_64_1.0.9.exe
+
+        # 58007 没有气球驱动
+        # https://windows-1251783334.cos.ap-shanghai.myqcloud.com/Win7_Win2008R2.zip                 有 32 位
+        # https://windows-1251783334.cos.ap-shanghai.myqcloud.com/Win8.1_Win2012R2.zip               有 32 位
+        # https://windows-1251783334.cos.ap-shanghai.myqcloud.com/Win10_2016_2019.zip                有 32 位
+        # https://windows-1251783334.cos.ap-shanghai.myqcloud.com/VirtIO_Win_58007.zip               有 32 位
+        # https://windows-1251783334.cos.ap-shanghai.myqcloud.com/Install_QCloudVirtIO.zip           只有 win10 有 32 位
+        # https://go2tencentcloud-1251783334.cos.accelerate.tencentcos.cn/latest/go2tencentcloud.zip 没有 32 位
+
+        # 58010
+        # https://windows-1251783334.cos.ap-shanghai.myqcloud.com/Install_KVMVirtIO.zip           只有 win10 有 32 位，没有气球驱动，netkvm 是社区版
+        # https://windows-1251783334.cos.ap-shanghai.myqcloud.com/Install_QCloudVirtIO_new.zip    只有 win10 有 32 位，只有 win10 有气球驱动
+        # https://winpecheck-1251783334.cos.accelerate.tencentcos.cn/Install_QCloudVirtIO_new.zip
+        # https://mirrors.cloud.tencent.com/install/cts/windows/Drivers.zip                       有 32 位，没有气球驱动
+        # https://mirrors.cloud.tencent.com/install/cts/windows/AllTools/Drivers.zip
+
+        # 腾讯云 windows server 2025 系统镜像，驱动是 58010
+
+        # Install_QCloudVirtIO_new.zip 可视为稳定版
+        # 因为 WinPE-Diag.7z\checks\50-DriverCleanup.ps1 用的是 Install_QCloudVirtIO_new.zip
+        # https://mirrors.cloud.tencent.com/install/cts/windows/WinPE-Diag.7z
+
+        # 第 1 步
+        # 从 Drivers.zip 获取 viostor netkvm qxldod 驱动
+        # 里面的 qxldod windows server 驱动和普通 windows 驱动文件相同
+        # XP 文件夹有个中文文件，busybox unzip 解压会报错，因此排除该文件夹
+        download https://mirrors.cloud.tencent.com/install/cts/windows/Drivers.zip $drv/Drivers.zip
+        unzip $drv/Drivers.zip -d $drv/qcloud/
+        unzip $drv/qcloud/Drivers/VirtIO_Win_20250827.zip -d $drv/qcloud/ -x '*/XP/*'
+
+        drivers=$(
+            case "$nt_ver" in
+            6.0)
+                # sha1
+                echo VioStor/Vista_Win2008
+                echo NetKVM/Vista_Win2008
+                # 没有 qxl/qxldod
+                ;;
+            6.1)
+                # sha1
+                echo VioStor/Win7_2008R2
+                echo NetKVM/Win7_Win2008R2
+                # 没有 qxl/qxldod
+                ;;
+            6.2)
+                echo VioStor/Win8_8.1_2012_2012R2
+                echo NetKVM/Win8_Win2012
+                echo qxldod/w8
+                ;;
+            6.3)
+                echo VioStor/Win8_8.1_2012_2012R2
+                echo NetKVM/Win8.1_Win2012R2
+                echo qxldod/w8.1
+                ;;
+            *)
+                echo VioStor/Win10_2016_2019
+                echo NetKVM/Win10_2016_2019
+                echo qxldod/w10
+                ;;
+            esac
+        )
+
+        local dir
+        for dir in $drivers; do
+            cp_drivers "$drv/qcloud/VirtIO_Win_20250827/$dir/$arch"
+        done
+
+        # 第 2 步
+        # 从 virtio_64_1.0.9.exe 获取气球驱动
+        if ! { is_nt_ver_ge 6.1 && [ "$arch_wim" = x86_64 ]; }; then
+            return
+        fi
         apk add 7zip
-        download https://mirrors.tencent.com/install/windows/virtio_64_1.0.9.exe $drv/virtio.exe true
+        download https://mirrors.cloud.tencent.com/install/windows/virtio_64_1.0.9.exe $drv/virtio.exe true
         exclude='$*' # 排除 $PLUGINSDIR
         override=u   # A(u)to rename all
         7z x $drv/virtio.exe -o$drv/qcloud/ -ao$override -x!$exclude
@@ -7680,6 +7842,10 @@ EOF
 
         for old_name in $drivers; do
             part=${old_name%%_*}
+            # 只复制气球驱动
+            if ! [ "$part" = "balloon" ]; then
+                continue
+            fi
             if ! [ "$old_name" = "$part" ]; then
                 find $drv/qcloud/$part -type f -iname "$old_name.*" | while read -r file; do
                     ext="${file##*.}"
@@ -8339,10 +8505,10 @@ get_ubuntu_kernel_flavor() {
     # https://github.com/canonical/cloud-init/blob/main/tools/ds-identify
     # http://git.annexia.org/?p=virt-what.git;a=blob;f=virt-what.in;hb=HEAD
 
-    is_ubuntu_lts && suffix=-hwe-$releasever || suffix=
+    is_ubuntu_lts && hwe_suffix=-hwe-$releasever || hwe_suffix=
 
     if [ "$no_cloud_kernel" = 1 ]; then
-        echo generic$suffix
+        echo generic$hwe_suffix
         return
     fi
 
@@ -8358,16 +8524,103 @@ get_ubuntu_kernel_flavor() {
         echo $vendor
         ;;
     *)
-        # 20.04 后才有
-        if is_virt_contains vmware && [ "$releasever" != 18.04 ]; then
-            echo vmware$suffix
+        # 只有 x86_64 有 vmware 内核
+        # 22.04 在 proposed 里面，我们不使用
+        # 24.04 在 main 里面
+        # 26.04 目前没有
+        # https://pkgs.org/download/linux-image-vmware
+        # https://packages.ubuntu.com/linux-image-vmware
+        if is_virt_contains vmware && [ "$releasever" = 24.04 ] && [ "$(uname -m)" = x86_64 ]; then
+            echo vmware
         elif is_virt; then
-            echo virtual$suffix
+            echo virtual$hwe_suffix
         else
-            echo generic$suffix
+            echo generic$hwe_suffix
         fi
         ;;
     esac
+}
+
+is_tencent_cloud() {
+    [ "$(cat /sys/devices/virtual/dmi/id/sys_vendor 2>/dev/null)" = 'Tencent Cloud' ]
+}
+
+add_max_sectors_kb_rule() {
+    local os_dir=$1
+
+    # 普通发行版
+    if [ -d $os_dir/etc/udev/rules.d/ ]; then
+        # 取自腾讯云 ubuntu 26.04 镜像
+        cat <<EOF >$os_dir/etc/udev/rules.d/80-max-sectors-blk.rules
+KERNEL=="vd*[a-z]", ACTION=="add|change", SUBSYSTEM=="block", RUN+="/bin/sh -c '/bin/echo 512 > /sys/%p/queue/max_sectors_kb'"
+EOF
+
+    # alpine
+    elif [ -f $os_dir/etc/mdev.conf ]; then
+        if ! grep -Eq '^vd.*max_sectors_kb' "$os_dir/etc/mdev.conf"; then
+            # shellcheck disable=SC2016
+            sed -Ei \
+                '/^vd\[a-z\]/s,$,; case "$ACTION" in add|change) if [[ "$MDEV" =~ [a-z]$ ]]; then echo 512 >/sys/class/block/$MDEV/queue/max_sectors_kb; fi;; esac,' \
+                "$os_dir/etc/mdev.conf"
+        fi
+    fi
+
+}
+
+set_max_sectors_kb_for_tencent_cloud_liveos() {
+    if is_tencent_cloud; then
+        local block
+        for block in /sys/class/block/vd[a-z]; do
+            if [ -d "$block" ]; then
+                echo 512 >"$block/queue/max_sectors_kb"
+            fi
+        done
+        add_max_sectors_kb_rule /
+        rc-service mdev restart
+        sleep 1
+        # update_part
+    fi
+}
+
+set_max_sectors_kb_for_tencent_cloud_persist() {
+    local os_dir etc_dir
+    if is_tencent_cloud && etc_dir=$({ ls -d /os/etc/ || ls -d /os/*/etc/; } 2>/dev/null); then
+        os_dir=$(dirname $etc_dir)
+        # 重新挂载为读写
+        mount -o remount,rw /os
+
+        # rule
+        add_max_sectors_kb_rule "$os_dir"
+
+        # swap on
+        # dracut 需要大量内存
+        # 防止之前有 swap
+        swapoff -a
+        rm -f $os_dir/swapfile
+        create_swap_if_ram_less_than 2048 $os_dir/swapfile
+
+        # 重新生成 initramfs
+        # debian/ubuntu
+        # 新版本 ubuntu 用的是 dracut，也有 update-initramfs 作为 wrapper
+        if is_have_cmd_on_disk $os_dir update-initramfs; then
+            chroot $os_dir update-initramfs -u -k all
+        # el
+        elif is_have_cmd_on_disk $os_dir dracut; then
+            chroot $os_dir dracut -f --regenerate-all
+        # arch
+        elif is_have_cmd_on_disk $os_dir mkinitcpio; then
+            echo 'FILES+=(/etc/udev/rules.d/80-max-sectors-blk.rules)' \
+                >$os_dir/etc/mkinitcpio.conf.d/80-max-sectors-blk.conf
+            chroot $os_dir mkinitcpio -P
+        # alpine
+        elif is_have_cmd_on_disk $os_dir mkinitfs; then
+            chroot $os_dir mkinitfs
+        fi
+
+        # swap off
+        swapoff -a
+        rm -f $os_dir/swapfile
+    fi
 }
 
 install_redhat_ubuntu() {
@@ -8486,6 +8739,9 @@ trans() {
         find_xda
     fi
 
+    # 腾讯云特殊处理
+    set_max_sectors_kb_for_tencent_cloud_liveos
+
     if [ "$distro" != "alpine" ]; then
         setup_web_if_enough_ram
         # util-linux 包含 lsblk
@@ -8575,6 +8831,11 @@ trans() {
             esac
             ;;
         esac
+    fi
+
+    # 腾讯云特殊处理
+    if ! { [ "$distro" = dd ] || [ "$distro" = nixos ]; }; then
+        set_max_sectors_kb_for_tencent_cloud_persist
     fi
 
     # 需要用到 lsblk efibootmgr ，只要 1M 左右容量
