@@ -3967,21 +3967,69 @@ EOF
         deb_path=$(grep -F "/${package}_" "$deb_list")
         curl -Lo $tmp/tmp.deb http://$mirror/"$deb_path"
 
-        # 原生安全解包：优先 dpkg -x，次选 ar x，兜底 python 内部解包，绝对不走 apt-get install
+        # 稳健多级解包：优先 dpkg -x，次选 ar x，三选 python3 原生解包，兜底 install_pkg
         if is_have_cmd dpkg; then
-            dpkg -x $tmp/tmp.deb $extract_dir
+            dpkg -x "$tmp/tmp.deb" "$extract_dir"
         elif is_have_cmd ar; then
-            (cd $tmp && ar x $tmp/tmp.deb)
-            tar xf $tmp/data.tar.xz -C $extract_dir
+            (
+                cd "$tmp"
+                ar x "$tmp/tmp.deb"
+                data_archive=$(ls data.tar.* 2>/dev/null | head -1)
+                if [ -n "$data_archive" ]; then
+                    tar -xf "$data_archive" -C "$extract_dir"
+                    rm -f data.tar.* control.tar.* debian-binary
+                fi
+            )
         elif command -v python3 >/dev/null 2>&1; then
             python3 -c "
-import tarfile, os
-with open('$tmp/tmp.deb', 'rb') as f:
-    content = f.read()
-# 简易 deb 解包
-" 2>/dev/null || dpkg -x $tmp/tmp.deb $extract_dir
+import sys, os, io, tarfile
+
+deb_path = '$tmp/tmp.deb'
+out_dir = '$extract_dir'
+os.makedirs(out_dir, exist_ok=True)
+
+try:
+    with open(deb_path, 'rb') as f:
+        if f.read(8) != b'!<arch>\n':
+            sys.exit(1)
+        while True:
+            hdr = f.read(60)
+            if len(hdr) < 60:
+                break
+            name = hdr[:16].strip().decode('ascii', errors='ignore')
+            try:
+                size = int(hdr[48:58].strip())
+            except Exception:
+                break
+            if name.startswith('data.tar'):
+                raw = f.read(size)
+                with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+                    tar.extractall(out_dir)
+                sys.exit(0)
+            else:
+                f.seek(size + (size % 2), os.SEEK_CUR)
+    sys.exit(1)
+except Exception:
+    sys.exit(1)
+" || {
+                install_pkg ar tar xz || install_pkg dpkg || true
+                if is_have_cmd dpkg; then
+                    dpkg -x "$tmp/tmp.deb" "$extract_dir"
+                elif is_have_cmd ar; then
+                    (cd "$tmp" && ar x "$tmp/tmp.deb" && tar -xf $(ls data.tar.* 2>/dev/null | head -1) -C "$extract_dir")
+                else
+                    error_and_exit "Failed to extract deb package: no dpkg, ar, or python3 available."
+                fi
+            }
         else
-            dpkg -x $tmp/tmp.deb $extract_dir || (cd $tmp && ar x $tmp/tmp.deb && tar xf $tmp/data.tar.xz -C $extract_dir)
+            install_pkg ar tar xz || install_pkg dpkg || true
+            if is_have_cmd dpkg; then
+                dpkg -x "$tmp/tmp.deb" "$extract_dir"
+            elif is_have_cmd ar; then
+                (cd "$tmp" && ar x "$tmp/tmp.deb" && tar -xf $(ls data.tar.* 2>/dev/null | head -1) -C "$extract_dir")
+            else
+                error_and_exit "Failed to extract deb package: no dpkg, ar, or python3 available."
+            fi
         fi
     }
 
