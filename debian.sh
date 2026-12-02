@@ -448,12 +448,23 @@ ${NODES_INIT_SNIPPET}
 echo ">>> 首次开机配置全部完成！"
 EOF
 
-# --- 修复旧系统源过期 & 准备环境 ---
-echo ">>> 正在准备基础运行环境..."
+# --- 准备基础运行环境 (自动补齐解压与重装依赖) ---
+echo ">>> 正在准备基础运行环境 (检查与补齐依赖)..."
 if command -v apt-get >/dev/null 2>&1; then
-    # 忽略 apt 仓库 Release 文件过期报错 (如旧系统 bullseye-security expired)
     echo 'Acquire::Check-Valid-Until "0";' > /etc/apt/apt.conf.d/99no-check-valid-until 2>/dev/null || true
-    apt-get update -o Acquire::Check-Valid-Until=false -y || true
+    apt-get update -o Acquire::Check-Valid-Until=false -y 2>/dev/null || true
+    apt-get install -y curl tar xz-utils binutils dpkg 2>/dev/null || apt-get install -y curl tar xz-utils binutils 2>/dev/null || true
+elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y curl tar xz binutils 2>/dev/null || true
+elif command -v yum >/dev/null 2>&1; then
+    yum install -y curl tar xz binutils 2>/dev/null || true
+elif command -v apk >/dev/null 2>&1; then
+    apk update 2>/dev/null || true
+    apk add curl tar xz binutils dpkg bash 2>/dev/null || true
+elif command -v zypper >/dev/null 2>&1; then
+    zypper --non-interactive install curl tar xz binutils 2>/dev/null || true
+elif command -v pacman >/dev/null 2>&1; then
+    pacman -Sy --noconfirm curl tar xz binutils 2>/dev/null || true
 fi
 
 # --- 启动自托管重装引擎 ---
