@@ -2712,9 +2712,12 @@ is_use_local_extlinux() {
 
 # 软 raid 时 xda 可能不是引导盘，以后再修正
 is_mbr_using_grub() {
+    # 只要系统存在 grub-mkconfig / grub2-mkconfig 并且有 grub.cfg，直接判定为 grub (完美兼容 GPT 分区与 RHEL/AlmaLinux)
+    if { is_have_cmd grub2-mkconfig || is_have_cmd grub-mkconfig; } &&        { [ -f /boot/grub2/grub.cfg ] || [ -f /boot/grub/grub.cfg ] || ls /boot/grub*/grub.cfg >/dev/null 2>&1; }; then
+        return 0
+    fi
     find_main_disk
-    # 各发行版不一定自带 strings hexdump xxd od 命令
-    head -c 440 /dev/$xda | grep -a -iq 'GRUB'
+    head -c 446 /dev/$xda | tail -c 128 | grep -a -Fq GRUB || head -c 440 /dev/$xda | grep -a -iq 'GRUB'
 }
 
 to_upper() {
@@ -5611,7 +5614,12 @@ EOF
         del_empty_lines <<EOF | del_comment_lines | tee -a $target_cfg
 set timeout_style=menu
 set timeout=5
+set default="$(get_entry_name)"
 menuentry "$(get_entry_name)" --unrestricted {
+    $(! is_in_windows && echo 'insmod xfs')
+    $(! is_in_windows && echo 'insmod ext2')
+    $(! is_in_windows && echo 'insmod part_gpt')
+    $(! is_in_windows && echo 'insmod part_msdos')
     $(! is_in_windows && echo 'insmod lvm')
     $(is_os_in_btrfs && echo 'set btrfs_relative_path=n')
     # fedora efi 没有 load_video
@@ -5626,6 +5634,21 @@ menuentry "$(get_entry_name)" --unrestricted {
 }
 EOF
         echo '### END reinstall.sh ###' >>$target_cfg
+
+        # 针对 UEFI 环境或多 boot 分区双重保险：同步写入 custom.cfg，避免云主机虚拟化丢弃 BootNext
+        if ! is_in_windows; then
+            for extra_cfg in /boot/grub2/custom.cfg /boot/grub/custom.cfg /boot/efi/EFI/*/custom.cfg; do
+                if [ -d "$(dirname "$extra_cfg")" ] && [ "$extra_cfg" != "$target_cfg" ]; then
+                    cp -f "$target_cfg" "$extra_cfg" 2>/dev/null || true
+                fi
+            done
+            # 同时将内核与 initrd 冗余同步一份至 /boot 目录，确保 /boot 独立分区时 search 必中
+            if [ -d /boot ]; then
+                cp -f /reinstall-vmlinuz /boot/ 2>/dev/null || true
+                is_have_initrd && cp -f /reinstall-initrd /boot/ 2>/dev/null || true
+                is_use_firmware && cp -f /reinstall-firmware /boot/ 2>/dev/null || true
+            fi
+        fi
 
         # 设置重启引导项
         if is_use_local_grub; then
